@@ -21,12 +21,14 @@ A single-header runtime IL2CPP dumper that extracts the following metadata:
 if (!rrid::init()) {
     MessageBox(0, L"Failed to initialize RRID", L"Failure", MB_ICONERROR);
     return false;
-}
+}    
+
 // Direct lookup
 RridImage*  image  = rrid::get_image("Assembly-CSharp.dll");
 RridClass*  klass  = image->get_class("RangedWeaponTrap", "");
 RridField*  field  = klass->get_field("reloadTime");
 RridMethod* method = klass->get_method("OnEnable", 0);
+
 // Iteration
 for (RridImage* image : rrid::get_images()) {
     if (!image) continue;
