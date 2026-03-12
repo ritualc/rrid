@@ -6,6 +6,7 @@ A single-header runtime IL2CPP dumper that extracts the following metadata:
 - Fields
 - Methods
 - Namespaces
+- Nested Types
 
 ## Features
 
@@ -32,8 +33,10 @@ RridMethod* method = klass->get_method("OnEnable", 0);
 // Iteration
 for (RridImage* image : rrid::get_images()) {
     if (!image) continue;
+
     for (RridClass* klass : image->get_classes()) {
         if (!klass) continue;
+
         for (RridField* field : klass->get_fields()) { ... }
         for (RridMethod* method : klass->get_methods()) { ... }
     }
@@ -42,7 +45,7 @@ for (RridImage* image : rrid::get_images()) {
 
 ## Example
 
-The project in the `example` directory contains basic code that iterates through every image, class, field, and method and writes the output to `dump.cs`, including namespaces, access modifiers, field offsets, and method RVAs.
+The project in the `example` directory contains basic code that iterates through every image, class, field, and method and writes the output to `dump.cs`, including namespaces, nested types, access modifiers, field offsets, and method RVAs.
 
 ## Notes
 

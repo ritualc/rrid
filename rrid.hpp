@@ -69,6 +69,8 @@ private:
 	std::vector<RridClass*> classes_pointers_;
 	std::vector<std::unique_ptr<RridClass>> classes_;
 	std::unordered_map<uint64_t, RridClass*> class_lookup_;
+
+	bool classes_initialized_ = false;
 };
 
 class RridClass {
@@ -90,6 +92,9 @@ public:
 
 	RridMethod* get_method(const std::string& name, int args_count);
 	const std::vector<RridMethod*>& get_methods();
+
+	RridClass* get_nested_type(const std::string& name);
+	const std::vector<RridClass*>& get_nested_types();
 private:
 	static std::string get_type_name(const void* type);
 
@@ -104,6 +109,13 @@ private:
 	std::vector<RridMethod*> methods_pointers_;
 	std::vector<std::unique_ptr<RridMethod>> methods_;
 	std::unordered_map<uint64_t, RridMethod*> methods_lookup_;
+
+	std::vector<RridClass*> nested_types_pointers_;
+	std::vector<std::unique_ptr<RridClass>> nested_types_;
+
+	bool fields_initialized_ = false;
+	bool methods_initialized_ = false;
+	bool nested_types_initialized_ = false;
 };
 
 class RridField {
@@ -133,6 +145,7 @@ public:
 	inline const std::string& get_return_type() const { return return_type_; }
 	inline uint32_t get_flags() const { return flags_; }
 	inline void* get_address() const { return address_; }
+	inline const void* get_raw() const { return method_; }
 
 	inline size_t get_param_count() const { return params_.size(); }
 	const std::vector<std::pair<std::string, std::string>>& get_params() const { return params_; }
@@ -152,6 +165,9 @@ namespace rrid {
 			// [ our state ]
 			void* jmp_rdx = nullptr;
 			bool initialized = false;
+
+			// MethodInfo::methodPointer
+			uint32_t method_pointer_offset = 0;
 
 			std::vector<std::unique_ptr<RridImage>> images;
 			std::unordered_map<std::string, RridImage*> image_lookup;
@@ -188,6 +204,7 @@ namespace rrid {
 				void(*free_memory)(void* ptr) = nullptr;
 				uint32_t(*get_method_flags)(const void* method, uint32_t* iflags) = nullptr;
 				bool (*is_method_instance)(const void* method) = nullptr;
+				void* (*get_class_nested_types)(void* klass, void** iter) = nullptr;
 			} api;
 		};
 
@@ -288,8 +305,7 @@ namespace rrid {
 			inline bool find_api_functions() {
 				auto& ctx = get_context();
 
-				// These two functions are internal helpers used by the IL2CPP stubs.
-				// The IL2CPP API functions themselves are just stubs and don't execute real code
+				// These two functions below are the actual internal functions that's used by the IL2CPP API functions.
 				ctx.api.domain_get = (decltype(ctx.api.domain_get))pattern::find_pattern("GameAssembly.dll", "\x48\x83\xEC\x00\x48\x63\x05\x00\x00\x00\x00\x48\x8D\x0D\x00\x00\x00\x00\x4C\x8B\x05\x00\x00\x00\x00\x48\x8D\x15\x00\x00\x00\x00\x8B\x0C\x08\x48\x8B\x44\x24\x00\x48\xC1\xE1\x00\x48\x03\xCA\x48\x3B\xC1\x73\x00\x48\x8B\x44\x24\x00\x48\x3B\xC2\x73\x00\x49\x63\x40\x00\x42\x8B\x4C\x00\x00\x48\x8B\x44\x24\x00\x49\x8D\x14\x88\x48\x3B\xC2\x0F\x83", "xxx?xxx????xxx????xxx????xxx????xxxxxxx?xxx?xxxxxxx?xxxx?xxxx?xxx?xxxx?xxxx?xxxxxxxxx");
 				ctx.api.thread_attach = (decltype(ctx.api.thread_attach))pattern::find_pattern("GameAssembly.dll", "\x40\x56\x48\x83\xEC\x00\x48\x8B\xF1\x48\x8B\x0D\x00\x00\x00\x00\x8B\x09", "xxxxx?xxxxxx????xx");
 			
@@ -321,13 +337,29 @@ namespace rrid {
 				ctx.api.free_memory = (decltype(ctx.api.free_memory))detail::find_api_function("il2cpp_free");
 				ctx.api.get_method_flags = (decltype(ctx.api.get_method_flags))detail::find_api_function("il2cpp_method_get_flags");
 				ctx.api.is_method_instance = (decltype(ctx.api.is_method_instance))detail::find_api_function("il2cpp_method_is_instance");
-				
+				ctx.api.get_class_nested_types = (decltype(ctx.api.get_class_nested_types))detail::find_api_function("il2cpp_class_get_nested_types");
+
+				// This is just a temporary way of dynamically getting 'MethodInfo::methodPointer' offset since it shifts each update, 
+				// there are more reliable ways of getting it by using 'MetadataCache::GetMethodPointer' for example, but this is just a PoC so it's fine.
+				void* address = pattern::find_pattern("GameAssembly.dll", "\xF3\x0F\x11\x4C\x24\x00\x4C\x8B\xDC\x48\x81\xEC\x00\x00\x00\x00\x49\x8D\x43\x00\x49\x89\x4B", "xxxxx?xxxxxx????xxx?xxx");
+				if (!address) {
+					address = pattern::find_pattern("GameAssembly.dll", "\xF3\x0F\x11\x54\x24\x00\xF3\x0F\x11\x4C\x24\x00\x4C\x8B\xDC\x48\x83\xEC\x00\x49\x89\x4B\x00\x49\x8B\xC1\x49\x8D\x4B\x00\x49\xC7\x43\x00\x00\x00\x00\x00\x49\x89\x4B\x00\x4D\x8D\x4B\x00\x49\x8D\x4B\x00\x45\x33\xC0\x49\x89\x4B\x00\x48\x8B\xD0\x48\x8B\x48", "xxxxx?xxxxx?xxxxxx?xxx?xxxxxx?xxx?????xxx?xxx?xxx?xxxxxx?xxxxxx");
+				}
+
+				if (address) {
+					// mov rcx, [rax+<METHOD_POINTER_OFFSET>]
+					auto mov = (uint8_t*)pattern::find_pattern((size_t)address, (size_t)address + 0x7E, "\x48\x8B\x48", "xxx");
+					if (mov) {
+						ctx.method_pointer_offset = mov[3];
+					}
+				}
+
 				return ctx.api.domain_get && ctx.api.thread_attach && ctx.api.get_assemblies && ctx.api.get_image && ctx.api.get_image_name && ctx.api.get_class_count &&
 					ctx.api.get_class_by_name && ctx.api.get_class && ctx.api.get_class_name && ctx.api.get_class_namespace && ctx.api.is_class_enum && ctx.api.is_class_valuetype &&
 					ctx.api.get_fields && ctx.api.get_field_by_name && ctx.api.get_field_name && ctx.api.get_field_flags && ctx.api.get_field_offset && ctx.api.get_field_type &&
 					ctx.api.get_type_name && ctx.api.get_method_by_name && ctx.api.get_methods && ctx.api.get_method_name && ctx.api.get_method_return_type &&
 					ctx.api.get_method_param_count && ctx.api.get_method_param_name && ctx.api.is_class_generic && ctx.api.get_method_param_type && ctx.api.free_memory &&
-					ctx.api.get_method_flags && ctx.api.is_method_instance;
+					ctx.api.get_method_flags && ctx.api.is_method_instance && ctx.api.get_class_nested_types && ctx.method_pointer_offset;
 			}
 		}
 
@@ -592,7 +624,7 @@ inline RridClass* RridImage::get_class(const std::string& name, const std::strin
 }
 
 inline const std::vector<RridClass*>& RridImage::get_classes() {
-	if (classes_pointers_.empty()) {
+	if (!classes_initialized_) {
 		auto& ctx = rrid::detail::get_context();
 		size_t class_count = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_class_count, image_);
 		classes_.reserve(class_count);
@@ -631,6 +663,8 @@ inline const std::vector<RridClass*>& RridImage::get_classes() {
 		classes_pointers_.reserve(classes_.size());
 		for (auto& cls : classes_)
 			classes_pointers_.push_back(cls.get());
+
+		classes_initialized_ = true;
 	}
 
 	return classes_pointers_;
@@ -704,7 +738,7 @@ inline RridField* RridClass::get_field(const std::string& name) {
 }
 
 inline const std::vector<RridField*>& RridClass::get_fields() {
-	if (fields_pointers_.empty()) {
+	if (!fields_initialized_) {
 		auto& ctx = rrid::detail::get_context();
 		void* iter = nullptr;
 		while (void* field = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_fields, (void*)class_, &iter)) {
@@ -745,6 +779,8 @@ inline const std::vector<RridField*>& RridClass::get_fields() {
 		for (auto& fld : fields_) {
 			fields_pointers_.push_back(fld.get());
 		}
+
+		fields_initialized_ = true;
 	}
 
 	return fields_pointers_;
@@ -774,8 +810,7 @@ inline RridMethod* RridClass::get_method(const std::string& name, int args_count
 		return nullptr;
 	}
 
-	// MethodInfo::methodPointer
-	auto addr = *(void**)((uint64_t)method + 0x48);
+	auto addr = *(void**)((uint64_t)method + ctx.method_pointer_offset);
 	
 	std::vector<std::pair<std::string, std::string>> params;
 	params.reserve(args_count);
@@ -801,7 +836,7 @@ inline RridMethod* RridClass::get_method(const std::string& name, int args_count
 }
 
 inline const std::vector<RridMethod*>& RridClass::get_methods() {
-	if (methods_pointers_.empty()) {
+	if (!methods_initialized_) {
 		auto& ctx = rrid::detail::get_context();
 		void* iter = nullptr;
 		while (const void* method = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_methods, (void*)class_, &iter)) {
@@ -827,8 +862,7 @@ inline const std::vector<RridMethod*>& RridClass::get_methods() {
 				continue;
 			}
 			
-			// MethodInfo::methodPointer
-			auto addr = *(void**)((uint64_t)method + 0x48);
+			auto addr = *(void**)((uint64_t)method + ctx.method_pointer_offset);
 
 			std::vector<std::pair<std::string, std::string>> params;
 			params.reserve(param_count);
@@ -856,9 +890,48 @@ inline const std::vector<RridMethod*>& RridClass::get_methods() {
 		for (auto& mtd : methods_) {
 			methods_pointers_.push_back(mtd.get());
 		}
+
+		methods_initialized_ = true;
 	}
 
 	return methods_pointers_;
+}
+
+inline RridClass* RridClass::get_nested_type(const std::string& name) {
+	for (RridClass* cls : get_nested_types()) {
+		if (cls->get_name() == name) {
+			return cls;
+		}
+	}
+
+	return nullptr;
+}
+
+inline const std::vector<RridClass*>& RridClass::get_nested_types() {
+	if (!nested_types_initialized_) {
+		auto& ctx = rrid::detail::get_context();
+		void* iter = nullptr;
+		while (void* nested_type = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_class_nested_types, (void*)class_, &iter)) {
+			const char* name = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_class_name, nested_type);
+			if (!name || !*name) {
+				continue;
+			}
+
+			const char* namespaze = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_class_namespace, nested_type);
+			if (!namespaze) {
+				continue;
+			}
+
+			auto cls = std::make_unique<RridClass>(name, namespaze, nested_type);
+			RridClass* ptr = cls.get();
+			nested_types_.push_back(std::move(cls));
+			nested_types_pointers_.push_back(ptr);
+		}
+
+		nested_types_initialized_ = true;
+	}
+
+	return nested_types_pointers_;
 }
 
 #endif // INCLUDE_RRID_HPP
