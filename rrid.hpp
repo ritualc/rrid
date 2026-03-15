@@ -108,7 +108,6 @@ private:
 
 	std::vector<RridMethod*> methods_pointers_;
 	std::vector<std::unique_ptr<RridMethod>> methods_;
-	std::unordered_map<uint64_t, RridMethod*> methods_lookup_;
 
 	std::vector<RridClass*> nested_types_pointers_;
 	std::vector<std::unique_ptr<RridClass>> nested_types_;
@@ -787,16 +786,19 @@ inline const std::vector<RridField*>& RridClass::get_fields() {
 }
 
 inline RridMethod* RridClass::get_method(const std::string& name, int args_count) {
-	uint64_t key = rrid::detail::fnv1a::hash_class(namespace_.c_str(), name_.c_str()) ^ rrid::detail::fnv1a::hash_class("", name.c_str()) ^ args_count;
-	auto it = methods_lookup_.find(key);
-	if (it != methods_lookup_.end()) {
-		return it->second;
-	}
-
 	auto& ctx = rrid::detail::get_context();
 	const void* method = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_method_by_name, (void*)class_, name.c_str(), args_count);
 	if (!method) {
 		return nullptr;
+	}
+
+	// Better and faster than getting parameters for each method :)
+	auto it = std::find_if(methods_pointers_.begin(), methods_pointers_.end(), [&](RridMethod* m) {
+		return m->get_raw() == method;
+	});
+
+	if (it != methods_pointers_.end()) {
+		return *it;
 	}
 	
 	uint32_t iflags = 0;
@@ -829,7 +831,7 @@ inline RridMethod* RridClass::get_method(const std::string& name, int args_count
 	auto mtd = std::make_unique<RridMethod>(name, get_type_name(return_type), params, flags, addr, method);
 	RridMethod* ptr = mtd.get();
 
-	methods_lookup_[key] = ptr;
+	methods_pointers_.push_back(ptr);
 	methods_.push_back(std::move(mtd));
 
 	return ptr;
@@ -840,14 +842,16 @@ inline const std::vector<RridMethod*>& RridClass::get_methods() {
 		auto& ctx = rrid::detail::get_context();
 		void* iter = nullptr;
 		while (const void* method = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_methods, (void*)class_, &iter)) {
-			const char* name = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_method_name, method);
-			if (!name || !*name) {
+			auto it = std::find_if(methods_pointers_.begin(), methods_pointers_.end(), [&](RridMethod* m) {
+				return m->get_raw() == method;
+			});
+
+			if (it != methods_pointers_.end()) {
 				continue;
 			}
-			
-			uint32_t param_count = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_method_param_count, method);
-			uint64_t key = rrid::detail::fnv1a::hash_class(namespace_.c_str(), name_.c_str()) ^ rrid::detail::fnv1a::hash_class("", name) ^ param_count;
-			if (methods_lookup_.find(key) != methods_lookup_.end()) {
+
+			const char* name = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_method_name, method);
+			if (!name || !*name) {
 				continue;
 			}
 
@@ -864,6 +868,7 @@ inline const std::vector<RridMethod*>& RridClass::get_methods() {
 			
 			auto addr = *(void**)((uint64_t)method + ctx.method_pointer_offset);
 
+			uint32_t param_count = rrid::detail::return_spoofer::spoof_call(ctx.jmp_rdx, ctx.api.get_method_param_count, method);
 			std::vector<std::pair<std::string, std::string>> params;
 			params.reserve(param_count);
 
@@ -878,10 +883,9 @@ inline const std::vector<RridMethod*>& RridClass::get_methods() {
 				params.emplace_back(get_type_name(param_type), param_name);
 			}
 
+
 			auto mtd = std::make_unique<RridMethod>(name, get_type_name(return_type), params, flags, addr, method);
 			RridMethod* ptr = mtd.get();
-
-			methods_lookup_[key] = ptr;
 			methods_.push_back(std::move(mtd));
 		}
 
